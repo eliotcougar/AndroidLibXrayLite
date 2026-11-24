@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -237,7 +238,12 @@ func (x *CoreController) getURL(url string, outboundTag string, headersJSON stri
 		applyRequestHeaders(req, headers)
 	}
 
-	resp, err := (&http.Client{Transport: tr, Timeout: timeout}).Do(req)
+	client := &http.Client{
+		Transport:     tr,
+		Timeout:       timeout,
+		CheckRedirect: checkCoreURLRedirect,
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -250,6 +256,38 @@ func (x *CoreController) getURL(url string, outboundTag string, headersJSON stri
 	}
 
 	return resp, nil
+}
+
+func checkCoreURLRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+
+	initial := via[0].URL
+	target := req.URL
+	if initial.Scheme != target.Scheme ||
+		!strings.EqualFold(initial.Hostname(), target.Hostname()) ||
+		originPort(initial) != originPort(target) {
+		// The request may carry credentials in arbitrary subscription headers.
+		clear(req.Header)
+		req.Host = ""
+		req.URL.User = nil
+	}
+	return nil
+}
+
+func originPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch u.Scheme {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
 }
 
 func applyRequestHeaders(req *http.Request, headers map[string]string) {

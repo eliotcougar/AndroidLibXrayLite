@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,42 @@ import (
 	core "github.com/xtls/xray-core/core"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 )
+
+func TestCoreURLRedirectKeepsRequestHeadersWithinTheOriginalOrigin(t *testing.T) {
+	initial := &http.Request{URL: &url.URL{Scheme: "https", Host: "example.test"}}
+	for _, tc := range []struct {
+		name, scheme, host string
+		keepHeaders        bool
+	}{
+		{"same origin", "https", "example.test", true},
+		{"explicit default port", "https", "EXAMPLE.test:443", true},
+		{"different scheme", "http", "example.test", false},
+		{"different port", "https", "example.test:8443", false},
+		{"different host", "https", "mirror.example.test", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := &http.Request{
+				URL:    &url.URL{Scheme: tc.scheme, Host: tc.host, User: url.User("test")},
+				Header: http.Header{"X-Test": {"value"}},
+				Host:   "example.test",
+			}
+			if err := checkCoreURLRedirect(request, []*http.Request{initial}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.keepHeaders {
+				if request.Header.Get("X-Test") != "value" || request.Host != "example.test" || request.URL.User == nil {
+					t.Fatal("same-origin request lost its metadata")
+				}
+			} else if len(request.Header) != 0 || request.Host != "" || request.URL.User != nil {
+				t.Fatal("cross-origin request retained origin-bound metadata")
+			}
+		})
+	}
+
+	if err := checkCoreURLRedirect(initial, make([]*http.Request, 10)); err == nil {
+		t.Fatal("redirect limit was not enforced")
+	}
+}
 
 func TestLegacyOutboundDelaySupportsGetOnlyEndpoints(t *testing.T) {
 	var getRequests, headRequests atomic.Int32
