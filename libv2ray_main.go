@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,7 +16,6 @@ import (
 	coreobservatoryburst "github.com/xtls/xray-core/app/observatory/burst"
 	corerouter "github.com/xtls/xray-core/app/router"
 	corecommlog "github.com/xtls/xray-core/common/log"
-	corefilesystem "github.com/xtls/xray-core/common/platform/filesystem"
 	core "github.com/xtls/xray-core/core"
 	coreextension "github.com/xtls/xray-core/features/extension"
 	coreoutbound "github.com/xtls/xray-core/features/outbound"
@@ -27,7 +24,6 @@ import (
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	browser_dialer "github.com/xtls/xray-core/transport/internet/browser_dialer"
-	mobasset "golang.org/x/mobile/asset"
 )
 
 // Constants for environment variables
@@ -108,14 +104,7 @@ func InitCoreEnv(envPath string, key string) {
 		setEnvVariable(xudpBaseKey, key)
 	}
 
-	// Custom file reader with path validation
-	corefilesystem.NewFileReader = func(path string) (io.ReadCloser, error) {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			_, file := filepath.Split(path)
-			return mobasset.Open(file)
-		}
-		return os.Open(path)
-	}
+	mobileAssetsEnabled.Store(true)
 }
 
 // NewCoreController initializes and returns a new CoreController instance
