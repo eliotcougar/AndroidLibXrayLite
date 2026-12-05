@@ -15,7 +15,6 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	core "github.com/xtls/xray-core/core"
 	corestats "github.com/xtls/xray-core/features/stats"
-	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 )
 
 // QueryAllOutboundTrafficStats retrieves and resets all outbound traffic counters.
@@ -64,7 +63,7 @@ func (x *CoreController) MeasureDelay(url string) (int64, error) {
 
 // MeasureOutboundDelay measures the outbound delay for a given configuration and URL
 func MeasureOutboundDelay(ConfigureFileContent string, url string) (int64, error) {
-	config, err := coreserial.LoadJSONConfig(strings.NewReader(ConfigureFileContent))
+	config, err := loadAndroidConfig(ConfigureFileContent)
 	if err != nil {
 		return -1, fmt.Errorf("config load error: %w", err)
 	}

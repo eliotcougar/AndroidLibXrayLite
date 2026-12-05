@@ -2,24 +2,18 @@ package libv2ray
 
 import (
 	"fmt"
-	"io"
 	"log"
 	"os"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 
 	coreapplog "github.com/xtls/xray-core/app/log"
 	corecommlog "github.com/xtls/xray-core/common/log"
-	corefilesystem "github.com/xtls/xray-core/common/platform/filesystem"
 	core "github.com/xtls/xray-core/core"
 	corestats "github.com/xtls/xray-core/features/stats"
-	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	browser_dialer "github.com/xtls/xray-core/transport/internet/browser_dialer"
 	coresplithttp "github.com/xtls/xray-core/transport/internet/splithttp"
-	mobasset "golang.org/x/mobile/asset"
 )
 
 // Constants for environment variables
@@ -76,14 +70,7 @@ func InitCoreEnv(envPath string, key string) {
 		setEnvVariable(xudpBaseKey, key)
 	}
 
-	// Custom file reader with path validation
-	corefilesystem.NewFileReader = func(path string) (io.ReadCloser, error) {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			_, file := filepath.Split(path)
-			return mobasset.Open(file)
-		}
-		return os.Open(path)
-	}
+	mobileAssetsEnabled.Store(true)
 }
 
 // NewCoreController initializes and returns a new CoreController instance
@@ -176,7 +163,7 @@ func (x *CoreController) doShutdown() {
 // doStartLoop sets up and starts the Xray core
 func (x *CoreController) doStartLoop(configContent string) error {
 	log.Println("initializing core...")
-	config, err := coreserial.LoadJSONConfig(strings.NewReader(configContent))
+	config, err := loadAndroidConfig(configContent)
 	if err != nil {
 		return fmt.Errorf("config error: %w", err)
 	}
