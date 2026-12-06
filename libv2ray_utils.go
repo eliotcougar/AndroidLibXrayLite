@@ -126,19 +126,42 @@ func configuredBalancerFallbacks(config *core.Config) map[string]string {
 	return fallbacks
 }
 
+const (
+	maxCoreTextResponseBytes = 4 << 20
+	maxCoreFileResponseBytes = 500 << 20
+)
+
 // GetUrlContent retrieves a URL through the requested outbound of the current core instance.
+// The response body is limited to 4 MiB.
 func (x *CoreController) GetUrlContent(url string, outboundTag string) (string, error) {
-	resp, err := x.getURL(context.Background(), url, outboundTag, "", 5*time.Second, 0)
+	if outboundTag == "" {
+		return "", errors.New("outbound tag is empty")
+	}
+	return x.getURLContent(url, outboundTag, "")
+}
+
+// GetRoutedUrlContent uses the running core's routing rules, as MeasureDelay does.
+func (x *CoreController) GetRoutedUrlContent(rawURL, headersJSON string) (string, error) {
+	content, err := x.getURLContent(rawURL, "", headersJSON)
+	var requestError *url.Error
+	if errors.As(err, &requestError) {
+		return "", requestError.Err
+	}
+	return content, err
+}
+
+func (x *CoreController) getURLContent(url, outboundTag, headersJSON string) (string, error) {
+	resp, err := x.getURL(context.Background(), url, outboundTag, headersJSON, 5*time.Second)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 
-	content, err := io.ReadAll(resp.Body)
-	if err != nil {
+	var content strings.Builder
+	if err := copyCoreResponseBody(&content, resp, maxCoreTextResponseBytes); err != nil {
 		return "", fmt.Errorf("failed to read response body: %w", err)
 	}
-	return string(content), nil
+	return content.String(), nil
 }
 
 // DownloadUrlToFile downloads a URL through the requested outbound of the
@@ -150,26 +173,24 @@ func (x *CoreController) DownloadUrlToFile(url string, outboundTag string, heade
 
 // DownloadUrlToFileWithHeaders downloads a URL and returns the final response
 // headers as a JSON object of string arrays, only after the file is complete.
-// It uses the same outbound routing and transactional file replacement as DownloadUrlToFile.
+// File downloads are limited to 500 MiB and replace the destination only on success.
 func (x *CoreController) DownloadUrlToFileWithHeaders(url string, outboundTag string, headersJSON string, filePath string, timeoutMillis int64) (string, error) {
-	return x.DownloadUrlToFileWithTimeouts(url, outboundTag, headersJSON, filePath, timeoutMillis, 0)
-}
-
-// DownloadUrlToFileWithTimeouts bounds the total transfer separately from the
-// time allowed for response headers and each blocking body read.
-func (x *CoreController) DownloadUrlToFileWithTimeouts(url string, outboundTag string, headersJSON string, filePath string, timeoutMillis, idleTimeoutMillis int64) (string, error) {
-	if filePath == "" {
-		return "", errors.New("file path is empty")
-	}
 	timeout := time.Duration(timeoutMillis) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	idle := time.Duration(idleTimeoutMillis) * time.Millisecond
-	resp, err := x.getURL(ctx, url, outboundTag, headersJSON, timeout, idle)
+	return x.downloadURLToFile(context.Background(), url, outboundTag, headersJSON, filePath, timeout, nil)
+}
+
+func (x *CoreController) downloadURLToFile(ctx context.Context, url, outboundTag, headersJSON, filePath string, timeout time.Duration, progress func()) (string, error) {
+	if filePath == "" {
+		return "", errors.New("file path is empty")
+	}
+	if outboundTag == "" {
+		return "", errors.New("outbound tag is empty")
+	}
+	resp, err := x.getURL(ctx, url, outboundTag, headersJSON, timeout)
 	if err != nil {
 		return "", err
 	}
@@ -179,10 +200,19 @@ func (x *CoreController) DownloadUrlToFileWithTimeouts(url string, outboundTag s
 	if err != nil {
 		return "", fmt.Errorf("failed to encode response headers: %w", err)
 	}
+	if progress != nil {
+		resp.Body = assetProgressReader{ReadCloser: resp.Body, progress: progress}
+	}
+	if err := saveCoreResponseFile(ctx, resp, filePath, maxCoreFileResponseBytes); err != nil {
+		return "", err
+	}
+	return string(responseHeaders), nil
+}
 
+func saveCoreResponseFile(ctx context.Context, resp *http.Response, filePath string, limit int64) error {
 	file, err := os.CreateTemp(filepath.Dir(filePath), "."+filepath.Base(filePath)+".*")
 	if err != nil {
-		return "", fmt.Errorf("failed to create temporary file: %w", err)
+		return fmt.Errorf("failed to create temporary file: %w", err)
 	}
 	temporaryPath := file.Name()
 	closed := false
@@ -193,40 +223,46 @@ func (x *CoreController) DownloadUrlToFileWithTimeouts(url string, outboundTag s
 		_ = os.Remove(temporaryPath)
 	}()
 
-	var body io.Reader = resp.Body
-	if idle > 0 {
-		body = idleTimeoutReader{reader: body, timeout: idle, cancel: cancel}
-	}
-	written, err := io.Copy(file, body)
-	if err != nil {
-		return "", fmt.Errorf("failed to write response body: %w", err)
-	}
-	if resp.ContentLength >= 0 && written != resp.ContentLength {
-		return "", fmt.Errorf("response length mismatch: expected %d bytes, got %d", resp.ContentLength, written)
+	if err := copyCoreResponseBody(file, resp, limit); err != nil {
+		return fmt.Errorf("failed to write response body: %w", err)
 	}
 	if err = file.Close(); err != nil {
-		return "", fmt.Errorf("failed to close temporary file: %w", err)
+		return fmt.Errorf("failed to close temporary file: %w", err)
 	}
 	closed = true
-	if err = os.Rename(temporaryPath, filePath); err != nil {
-		return "", fmt.Errorf("failed to replace destination file: %w", err)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return string(responseHeaders), nil
+	if err = os.Rename(temporaryPath, filePath); err != nil {
+		return fmt.Errorf("failed to replace destination file: %w", err)
+	}
+	return nil
 }
 
-type idleTimeoutReader struct {
-	reader  io.Reader
-	timeout time.Duration
-	cancel  context.CancelFunc
+func copyCoreResponseBody(dst io.Writer, resp *http.Response, limit int64) error {
+	if resp.ContentLength > limit {
+		return fmt.Errorf("response exceeds %d-byte limit", limit)
+	}
+	written, err := io.Copy(dst, io.LimitReader(resp.Body, limit))
+	if err != nil {
+		return err
+	}
+	if written == limit {
+		// Check for more data without writing past the limit or truncating a successful response.
+		var extra [1]byte
+		if _, err := io.ReadFull(resp.Body, extra[:]); err == nil {
+			return fmt.Errorf("response exceeds %d-byte limit", limit)
+		} else if err != io.EOF {
+			return err
+		}
+	}
+	if resp.ContentLength >= 0 && written != resp.ContentLength {
+		return fmt.Errorf("response length mismatch: expected %d bytes, got %d", resp.ContentLength, written)
+	}
+	return nil
 }
 
-func (r idleTimeoutReader) Read(p []byte) (int, error) {
-	timer := time.AfterFunc(r.timeout, r.cancel)
-	defer timer.Stop()
-	return r.reader.Read(p)
-}
-
-func (x *CoreController) getURL(ctx context.Context, url string, outboundTag string, headersJSON string, timeout, headerTimeout time.Duration) (*http.Response, error) {
+func (x *CoreController) getURL(ctx context.Context, url string, outboundTag string, headersJSON string, timeout time.Duration) (*http.Response, error) {
 	x.coreMutex.Lock()
 	inst := x.coreInstance
 	running := x.IsRunning
@@ -235,22 +271,21 @@ func (x *CoreController) getURL(ctx context.Context, url string, outboundTag str
 	if !running || inst == nil {
 		return nil, errors.New("core is not running")
 	}
-	if outboundTag == "" {
-		return nil, errors.New("outbound tag is empty")
-	}
-
 	tr := &http.Transport{
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: headerTimeout,
-		DisableKeepAlives:     true,
+		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dest, err := corenet.ParseDestination(fmt.Sprintf("%s:%s", network, addr))
 			if err != nil {
 				return nil, err
 			}
-			ctx = coresession.SetForcedOutboundTagToContext(ctx, outboundTag)
+			if outboundTag != "" {
+				ctx = coresession.SetForcedOutboundTagToContext(ctx, outboundTag)
+			}
 			return core.Dial(ctx, inst, dest)
 		},
+	}
+	if timeout > 0 {
+		tr.TLSHandshakeTimeout = 5 * time.Second
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
