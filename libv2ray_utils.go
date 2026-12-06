@@ -128,7 +128,7 @@ func configuredBalancerFallbacks(config *core.Config) map[string]string {
 
 // GetUrlContent retrieves a URL through the requested outbound of the current core instance.
 func (x *CoreController) GetUrlContent(url string, outboundTag string) (string, error) {
-	resp, err := x.getURL(url, outboundTag, "", 5*time.Second)
+	resp, err := x.getURL(context.Background(), url, outboundTag, "", 5*time.Second, 0)
 	if err != nil {
 		return "", err
 	}
@@ -152,6 +152,12 @@ func (x *CoreController) DownloadUrlToFile(url string, outboundTag string, heade
 // headers as a JSON object of string arrays, only after the file is complete.
 // It uses the same outbound routing and transactional file replacement as DownloadUrlToFile.
 func (x *CoreController) DownloadUrlToFileWithHeaders(url string, outboundTag string, headersJSON string, filePath string, timeoutMillis int64) (string, error) {
+	return x.DownloadUrlToFileWithTimeouts(url, outboundTag, headersJSON, filePath, timeoutMillis, 0)
+}
+
+// DownloadUrlToFileWithTimeouts bounds the total transfer separately from the
+// time allowed for response headers and each blocking body read.
+func (x *CoreController) DownloadUrlToFileWithTimeouts(url string, outboundTag string, headersJSON string, filePath string, timeoutMillis, idleTimeoutMillis int64) (string, error) {
 	if filePath == "" {
 		return "", errors.New("file path is empty")
 	}
@@ -160,7 +166,10 @@ func (x *CoreController) DownloadUrlToFileWithHeaders(url string, outboundTag st
 		timeout = 15 * time.Second
 	}
 
-	resp, err := x.getURL(url, outboundTag, headersJSON, timeout)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	idle := time.Duration(idleTimeoutMillis) * time.Millisecond
+	resp, err := x.getURL(ctx, url, outboundTag, headersJSON, timeout, idle)
 	if err != nil {
 		return "", err
 	}
@@ -184,7 +193,11 @@ func (x *CoreController) DownloadUrlToFileWithHeaders(url string, outboundTag st
 		_ = os.Remove(temporaryPath)
 	}()
 
-	written, err := io.Copy(file, resp.Body)
+	var body io.Reader = resp.Body
+	if idle > 0 {
+		body = idleTimeoutReader{reader: body, timeout: idle, cancel: cancel}
+	}
+	written, err := io.Copy(file, body)
 	if err != nil {
 		return "", fmt.Errorf("failed to write response body: %w", err)
 	}
@@ -201,7 +214,19 @@ func (x *CoreController) DownloadUrlToFileWithHeaders(url string, outboundTag st
 	return string(responseHeaders), nil
 }
 
-func (x *CoreController) getURL(url string, outboundTag string, headersJSON string, timeout time.Duration) (*http.Response, error) {
+type idleTimeoutReader struct {
+	reader  io.Reader
+	timeout time.Duration
+	cancel  context.CancelFunc
+}
+
+func (r idleTimeoutReader) Read(p []byte) (int, error) {
+	timer := time.AfterFunc(r.timeout, r.cancel)
+	defer timer.Stop()
+	return r.reader.Read(p)
+}
+
+func (x *CoreController) getURL(ctx context.Context, url string, outboundTag string, headersJSON string, timeout, headerTimeout time.Duration) (*http.Response, error) {
 	x.coreMutex.Lock()
 	inst := x.coreInstance
 	running := x.IsRunning
@@ -215,8 +240,9 @@ func (x *CoreController) getURL(url string, outboundTag string, headersJSON stri
 	}
 
 	tr := &http.Transport{
-		TLSHandshakeTimeout: 5 * time.Second,
-		DisableKeepAlives:   true,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: headerTimeout,
+		DisableKeepAlives:     true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dest, err := corenet.ParseDestination(fmt.Sprintf("%s:%s", network, addr))
 			if err != nil {
@@ -226,7 +252,7 @@ func (x *CoreController) getURL(url string, outboundTag string, headersJSON stri
 			return core.Dial(ctx, inst, dest)
 		},
 	}
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}

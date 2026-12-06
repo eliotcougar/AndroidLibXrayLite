@@ -65,6 +65,41 @@ func TestRunningConfigTracksSuccessfulResetRollbackAndStop(t *testing.T) {
 	}
 }
 
+func TestStopDuringNetworkResetStopsTheReplacement(t *testing.T) {
+	controller := runningConfigTestController(t)
+	restarting := make(chan struct{})
+	resume := make(chan struct{})
+	resetDone := make(chan error, 1)
+	go func() {
+		resetDone <- controller.resetNetworkStateWithConfigAndStarter(integrationReplacementConfig, "", "",
+			func(content, tag, target string) error {
+				close(restarting)
+				<-resume
+				return controller.doStartLoop(content, tag, target)
+			})
+	}()
+	<-restarting
+	wasRunning := controller.IsRunning
+
+	stopping := make(chan struct{})
+	stopDone := make(chan error, 1)
+	go func() {
+		close(stopping)
+		stopDone <- controller.StopLoop()
+	}()
+	<-stopping
+	close(resume)
+	if err := <-resetDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-stopDone; err != nil {
+		t.Fatal(err)
+	}
+	if wasRunning || controller.IsRunning || controller.GetRunningConfig() != "" {
+		t.Fatal("the reset must expose the transient stopped state and StopLoop must stop the replacement")
+	}
+}
+
 func TestRunningConfigIsEmptyAfterFailedRecovery(t *testing.T) {
 	controller := runningConfigTestController(t)
 	err := controller.resetNetworkStateWithConfigAndStarter(integrationReplacementConfig, "", "", func(string, string, string) error {

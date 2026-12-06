@@ -1,7 +1,9 @@
 package libv2ray
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	core "github.com/xtls/xray-core/core"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
@@ -200,6 +203,45 @@ func TestDownloadUrlToFileFailureDoesNotPublishHeadersOrBody(t *testing.T) {
 				t.Fatalf("temporary files leaked: %v, error = %v", files, err)
 			}
 		})
+	}
+}
+
+func TestDownloadUrlToFileSeparatesTransferAndReadTimeouts(t *testing.T) {
+	controller := testHTTPController(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "3")
+		_, _ = w.Write([]byte("a"))
+		w.(http.Flusher).Flush()
+		if r.URL.Path == "/stall" {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+			return
+		}
+		for _, chunk := range []string{"b", "c"} {
+			time.Sleep(300 * time.Millisecond)
+			_, _ = w.Write([]byte(chunk))
+			w.(http.Flusher).Flush()
+		}
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	complete := filepath.Join(dir, "complete")
+	if _, err := controller.DownloadUrlToFileWithTimeouts(server.URL, "proxy", "", complete, 5_000, 500); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := os.ReadFile(complete); err != nil || string(body) != "abc" {
+		t.Fatalf("body = %q, error = %v", body, err)
+	}
+
+	stalled := filepath.Join(dir, "stalled")
+	if _, err := controller.DownloadUrlToFileWithTimeouts(server.URL+"/stall", "proxy", "", stalled, 5_000, 500); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected the read deadline to cancel the stalled body, got %v", err)
+	}
+	if _, err := os.Stat(stalled); !os.IsNotExist(err) {
+		t.Fatalf("stalled transfer published the destination, stat error = %v", err)
 	}
 }
 
