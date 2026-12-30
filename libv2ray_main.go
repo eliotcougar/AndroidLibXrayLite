@@ -15,12 +15,9 @@ import (
 	coreobservatory "github.com/xtls/xray-core/app/observatory"
 	coreobservatoryburst "github.com/xtls/xray-core/app/observatory/burst"
 	corerouter "github.com/xtls/xray-core/app/router"
+	corestats "github.com/xtls/xray-core/app/stats"
 	corecommlog "github.com/xtls/xray-core/common/log"
 	core "github.com/xtls/xray-core/core"
-	coreextension "github.com/xtls/xray-core/features/extension"
-	coreoutbound "github.com/xtls/xray-core/features/outbound"
-	corerouting "github.com/xtls/xray-core/features/routing"
-	corestats "github.com/xtls/xray-core/features/stats"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	browser_dialer "github.com/xtls/xray-core/transport/internet/browser_dialer"
@@ -49,10 +46,17 @@ type routedBalancerPlan struct {
 
 // CoreController represents a controller for managing Xray core instance lifecycle
 type CoreController struct {
-	CallbackHandler          CoreCallbackHandler
-	statsManager             corestats.Manager
-	coreMutex                sync.Mutex
-	coreInstance             *core.Instance
+	mu            sync.Mutex
+	callback      CoreCallbackHandler
+	instance      *core.Instance
+	stats         *corestats.Instance
+	probeContext  context.Context
+	cancelProbes  context.CancelFunc
+	probes        sync.WaitGroup
+	notifications []lifecycleNotification
+	notifying     bool
+
+	tunFd                    int32
 	configContent            string
 	stopTargetWatch          func()
 	stopWarmRouteWatch       func()
@@ -63,8 +67,17 @@ type CoreController struct {
 	networkObservationOrder  []string
 	pendingObservation       *networkObservationState
 	restoredObservationCount int32
-	IsRunning                bool
 }
+
+type lifecycleNotification struct {
+	callback CoreCallbackHandler
+	running  bool
+	status   string
+	code     int
+}
+
+// Xray reads process-wide environment settings during instance initialization.
+var coreInitMu sync.Mutex
 
 // CoreCallbackHandler defines interface for receiving callbacks and notifications from the core service
 type CoreCallbackHandler interface {
@@ -93,6 +106,9 @@ func setEnvVariable(key, value string) {
 // It sets up asset path, certificate path, XUDP base key and customizes the file reader
 // to support Android asset system
 func InitCoreEnv(envPath string, key string) {
+	coreInitMu.Lock()
+	defer coreInitMu.Unlock()
+
 	// Set asset/cert paths
 	if len(envPath) > 0 {
 		setEnvVariable(coreAsset, envPath)
@@ -107,40 +123,58 @@ func InitCoreEnv(envPath string, key string) {
 	mobileAssetsEnabled.Store(true)
 }
 
-// NewCoreController initializes and returns a new CoreController instance
-// Sets up the console log handler and associates it with the provided callback handler
-func NewCoreController(s CoreCallbackHandler) *CoreController {
-	// Register custom logger
-	if err := coreapplog.RegisterHandlerCreator(
-		coreapplog.LogType_Console,
-		func(lt coreapplog.LogType, options coreapplog.HandlerCreatorOptions) (corecommlog.Handler, error) {
-			return corecommlog.NewLogger(createStdoutLogWriter()), nil
-		},
-	); err != nil {
-		log.Printf("Failed to register log handler: %v", err)
-	}
-
-	return &CoreController{
-		CallbackHandler: s,
+func init() {
+	// Xray reads HandlerCreators without synchronization. Install our console logger before use.
+	coreapplog.HandlerCreators[coreapplog.LogType_Console] = func(
+		lt coreapplog.LogType,
+		options coreapplog.HandlerCreatorOptions,
+	) (corecommlog.Handler, error) {
+		return corecommlog.NewLogger(createStdoutLogWriter()), nil
 	}
 }
 
-// StartLoop initializes and starts the core processing loop
-// Thread-safe method that configures and runs the Xray core with the provided configuration
-// Returns immediately if the core is already running
-func (x *CoreController) StartLoop(configContent string, tunFd int32) (err error) {
-	// Set TUN fd key, 0 means do not use TUN
-	setEnvVariable(tunFdKey, strconv.Itoa(int(tunFd)))
+// NewCoreController initializes and returns a new CoreController instance
+// and associates it with the provided callback handler
+func NewCoreController(s CoreCallbackHandler) *CoreController {
+	return &CoreController{callback: s}
+}
 
-	x.coreMutex.Lock()
-	defer x.coreMutex.Unlock()
+// GetCallbackHandler returns the handler for future lifecycle notifications.
+func (x *CoreController) GetCallbackHandler() CoreCallbackHandler {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.callback
+}
 
-	if x.IsRunning {
-		log.Println("Core is already running")
+// SetCallbackHandler replaces the handler for future lifecycle notifications.
+func (x *CoreController) SetCallbackHandler(callback CoreCallbackHandler) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.callback = callback
+}
+
+// GetIsRunning reports whether the controller has a started core.
+func (x *CoreController) GetIsRunning() bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.instance != nil
+}
+
+// SetIsRunning retains the existing Java binding and has no effect.
+//
+// Deprecated: Use StartLoop and StopLoop to change the running state.
+func (x *CoreController) SetIsRunning(_ bool) {}
+
+// StartLoop starts the core unless it is already running.
+func (x *CoreController) StartLoop(configContent string, tunFd int32) error {
+	x.mu.Lock()
+	defer x.unlockAndNotify()
+	if x.instance != nil {
 		return nil
 	}
-	x.clearObservationStates()
 
+	x.clearObservationStates()
+	x.tunFd = tunFd
 	if err := x.doStartLoop(configContent, "", ""); err != nil {
 		return err
 	}
@@ -148,20 +182,80 @@ func (x *CoreController) StartLoop(configContent string, tunFd int32) (err error
 	return nil
 }
 
-// StopLoop safely stops the core processing loop and releases resources
-// Thread-safe method that shuts down the core instance and triggers necessary callbacks
+// StopLoop shuts down the core and releases its resources.
 func (x *CoreController) StopLoop() error {
-	x.coreMutex.Lock()
-	defer x.coreMutex.Unlock()
+	x.mu.Lock()
+	defer x.unlockAndNotify()
 	x.clearObservationStates()
-
-	if x.IsRunning {
+	x.configContent = ""
+	x.tunFd = 0
+	if x.instance != nil {
 		x.doShutdown()
-		x.configContent = ""
-		x.CallbackHandler.Shutdown()
-		x.CallbackHandler.OnEmitStatus(0, "Core stopped")
+		x.queueNotification(false)
 	}
 	return nil
+}
+
+func (x *CoreController) queueStatus(code int, status string) {
+	if x.callback != nil {
+		x.notifications = append(x.notifications, lifecycleNotification{callback: x.callback, code: code, status: status})
+	}
+}
+
+// queueNotification snapshots the handler at the transition, with mu held.
+func (x *CoreController) queueNotification(running bool) {
+	if x.callback != nil {
+		x.notifications = append(x.notifications, lifecycleNotification{
+			callback: x.callback,
+			running:  running,
+		})
+	}
+}
+
+// unlockAndNotify takes ownership of the queue before releasing mu. Reentrant
+// and concurrent transitions can enqueue while the callback is running.
+func (x *CoreController) unlockAndNotify() {
+	defer x.mu.Unlock()
+	if x.notifying {
+		return
+	}
+	x.notifying = true
+	defer func() { x.notifying = false }()
+	for len(x.notifications) > 0 {
+		notification := x.notifications[0]
+		x.notifications[0] = lifecycleNotification{}
+		x.notifications = x.notifications[1:]
+		x.notify(notification)
+	}
+	x.notifications = nil
+}
+
+func (x *CoreController) notify(notification lifecycleNotification) {
+	x.mu.Unlock()
+	defer x.mu.Lock()
+	if notification.status != "" {
+		notification.callback.OnEmitStatus(notification.code, notification.status)
+		return
+	}
+	if notification.running {
+		notification.callback.Startup()
+		notification.callback.OnEmitStatus(0, "Started successfully, running")
+		return
+	}
+	notification.callback.Shutdown()
+	notification.callback.OnEmitStatus(0, "Core stopped")
+}
+
+// CheckVersionX returns the library and Xray versions
+func CheckVersionX() string {
+	return fmt.Sprintf("Lib v%d, Xray-core v%s", libVersion, core.Version())
+}
+
+// ReconcileBrowserDialer updates the browser dialer address and reloads its configuration
+// If the dialer address is empty, it will disable the browser dialer and close existing connections
+func ReconcileBrowserDialer(dialerAddr string) {
+	setEnvVariable(browserDialerAddress, dialerAddr)
+	browser_dialer.Reload()
 }
 
 // ResetNetworkState recreates the running Xray instance while keeping the
@@ -229,8 +323,8 @@ func (x *CoreController) resetNetworkStateWithConfigAndStarter(
 	replacementConfig, balancerTag, target string,
 	startLoop func(string, string, string) error,
 ) error {
-	x.coreMutex.Lock()
-	defer x.coreMutex.Unlock()
+	x.mu.Lock()
+	defer x.unlockAndNotify()
 	return x.resetNetworkStateWithConfigAndStarterLocked(replacementConfig, balancerTag, target, startLoop)
 }
 
@@ -239,7 +333,7 @@ func (x *CoreController) resetNetworkStateWithConfigAndStarterLocked(
 	startLoop func(string, string, string) error,
 ) error {
 
-	if !x.IsRunning {
+	if x.instance == nil {
 		return nil
 	}
 	if x.configContent == "" {
@@ -260,7 +354,7 @@ func (x *CoreController) resetNetworkStateWithConfigAndStarterLocked(
 				resetErr,
 				rollbackErr,
 			)
-			x.CallbackHandler.OnEmitStatus(1, message)
+			x.queueStatus(1, message)
 			return fmt.Errorf(
 				"core network state reset failed: %w; original configuration recovery failed: %v",
 				resetErr,
@@ -269,13 +363,13 @@ func (x *CoreController) resetNetworkStateWithConfigAndStarterLocked(
 		}
 
 		x.configContent = originalConfig
-		x.CallbackHandler.OnEmitStatus(0, "Core network state reset recovered using the original configuration")
+		x.queueStatus(0, "Core network state reset recovered using the original configuration")
 		log.Println("Core network state reset recovered using the original configuration")
 		return nil
 	}
 
 	x.configContent = replacementConfig
-	x.CallbackHandler.OnEmitStatus(0, "Core network state reset")
+	x.queueStatus(0, "Core network state reset")
 	log.Println("Core network state reset successfully")
 	return nil
 }
@@ -284,13 +378,13 @@ func (x *CoreController) resetNetworkStateWithConfigAndStarterLocked(
 // outbound. An empty result means the observatory has not produced a viable
 // target yet or the running profile has no compatible balancer.
 func (x *CoreController) GetBalancerPrincipleTarget(balancerTag string) (string, error) {
-	x.coreMutex.Lock()
-	defer x.coreMutex.Unlock()
+	x.mu.Lock()
+	defer x.mu.Unlock()
 
-	if !x.IsRunning || x.coreInstance == nil {
+	if x.instance == nil {
 		return "", nil
 	}
-	return firstBalancerPrincipleTarget(x.coreInstance, balancerTag)
+	return firstBalancerPrincipleTarget(x.instance, balancerTag)
 }
 
 func routedBalancerPlanForConfig(config *core.Config) (routedBalancerPlan, error) {
@@ -341,22 +435,6 @@ func routedBalancerPlanForConfig(config *core.Config) (routedBalancerPlan, error
 	return routedBalancerPlan{}, nil
 }
 
-func balancerFeatures(inst *core.Instance) (corerouting.BalancerPrincipleTarget, corerouting.BalancerOverrider, error) {
-	if inst == nil {
-		return nil, nil, errors.New("core instance is nil")
-	}
-	feature := inst.GetFeature(corerouting.RouterType())
-	principle, ok := feature.(corerouting.BalancerPrincipleTarget)
-	if !ok {
-		return nil, nil, errors.New("router does not expose balancer principle targets")
-	}
-	overrider, ok := feature.(corerouting.BalancerOverrider)
-	if !ok {
-		return nil, nil, errors.New("router does not support balancer overrides")
-	}
-	return principle, overrider, nil
-}
-
 func firstBalancerPrincipleTarget(inst *core.Instance, balancerTag string) (string, error) {
 	if balancerTag == "" {
 		return "", nil
@@ -364,11 +442,7 @@ func firstBalancerPrincipleTarget(inst *core.Instance, balancerTag string) (stri
 	if inst == nil {
 		return "", errors.New("core instance is nil")
 	}
-	principle, ok := inst.GetFeature(corerouting.RouterType()).(corerouting.BalancerPrincipleTarget)
-	if !ok {
-		return "", errors.New("router does not expose balancer principle targets")
-	}
-	targets, err := principle.GetPrincipleTarget(balancerTag)
+	targets, err := inst.Router.GetPrincipleTarget(balancerTag)
 	if err != nil {
 		return "", err
 	}
@@ -384,31 +458,18 @@ func setBalancerOverride(inst *core.Instance, balancerTag, target string) error 
 	if balancerTag == "" || target == "" {
 		return errors.New("balancer tag and target are required")
 	}
-	manager, ok := inst.GetFeature(coreoutbound.ManagerType()).(coreoutbound.Manager)
-	if !ok || manager.GetHandler(target) == nil {
+	if inst.Outbound.GetHandler(target) == nil {
 		return fmt.Errorf("outbound %q is not present", target)
 	}
-	_, overrider, err := balancerFeatures(inst)
-	if err != nil {
-		return err
-	}
-	return overrider.SetOverrideTarget(balancerTag, target)
+	return inst.Router.SetOverrideTarget(balancerTag, target)
 }
 
 func clearBalancerOverride(inst *core.Instance, balancerTag string) error {
-	_, overrider, err := balancerFeatures(inst)
-	if err != nil {
-		return err
-	}
-	return overrider.SetOverrideTarget(balancerTag, "")
+	return inst.Router.SetOverrideTarget(balancerTag, "")
 }
 
 func getBalancerOverride(inst *core.Instance, balancerTag string) (string, error) {
-	_, overrider, err := balancerFeatures(inst)
-	if err != nil {
-		return "", err
-	}
-	return overrider.GetOverrideTarget(balancerTag)
+	return inst.Router.GetOverrideTarget(balancerTag)
 }
 
 func observationResultDeadlineForProbe(probeDeadline time.Duration) (time.Duration, error) {
@@ -459,12 +520,8 @@ func watchBalancerTargetChangesWithInterval(
 	if inst == nil {
 		return nil, errors.New("core instance is nil")
 	}
-	observer := inst.GetFeature(coreextension.ObservatoryType())
-	if _, ok := observer.(coreextension.Observatory); !ok {
+	if inst.Observatory == nil {
 		return nil, errors.New("observatory is unavailable")
-	}
-	if _, ok := inst.GetFeature(corerouting.RouterType()).(corerouting.BalancerPrincipleTarget); !ok {
-		return nil, errors.New("router does not expose balancer principle targets")
 	}
 	if pollInterval <= 0 {
 		return nil, errors.New("balancer target poll interval must be positive")
@@ -539,8 +596,8 @@ func observeOutbound(inst *core.Instance, target string) (outboundObservation, e
 	if target == "" {
 		return outboundObservationUnknown, nil
 	}
-	observer, ok := inst.GetFeature(coreextension.ObservatoryType()).(coreextension.Observatory)
-	if !ok {
+	observer := inst.Observatory
+	if observer == nil {
 		return outboundObservationUnknown, errors.New("observatory is unavailable")
 	}
 	report, err := observer.GetObservation(context.Background())
@@ -566,7 +623,7 @@ func probeRouteFirst(inst *core.Instance, target, reason string) bool {
 	if target == "" {
 		return false
 	}
-	observer, ok := inst.GetFeature(coreextension.ObservatoryType()).(coreextension.BurstObservatory)
+	observer, ok := inst.Observatory.(coreobservatory.BurstObservatory)
 	if !ok {
 		return false
 	}
@@ -731,18 +788,6 @@ func reportWarmRouteReadinessDeadline(
 	}
 }
 
-// CheckVersionX returns the library and Xray versions
-func CheckVersionX() string {
-	return fmt.Sprintf("Lib v%d, Xray-core v%s", libVersion, core.Version())
-}
-
-// ReconcileBrowserDialer updates the browser dialer address and reloads its configuration
-// If the dialer address is empty, it will disable the browser dialer and close existing connections
-func ReconcileBrowserDialer(dialerAddr string) {
-	setEnvVariable(browserDialerAddress, dialerAddr)
-	browser_dialer.Reload()
-}
-
 // doShutdown shuts down the Xray instance and cleans up resources
 func (x *CoreController) doShutdown() {
 	if x.warmRouteTimer != nil {
@@ -757,19 +802,21 @@ func (x *CoreController) doShutdown() {
 		x.stopWarmRouteWatch()
 		x.stopWarmRouteWatch = nil
 	}
-	if x.coreInstance != nil {
-		if err := x.coreInstance.Close(); err != nil {
-			log.Printf("core shutdown error: %v", err)
-		}
-		x.coreInstance = nil
+	// Keep new probes out until the active probes release the instance.
+	x.cancelProbes()
+	x.probes.Wait()
+	x.probeContext, x.cancelProbes = nil, nil
+
+	if err := x.instance.Close(); err != nil {
+		log.Printf("core shutdown error: %v", err)
 	}
-	x.IsRunning = false
-	x.statsManager = nil
+	x.instance, x.stats = nil, nil
 }
 
 // doStartLoop sets up and starts the Xray core
 func (x *CoreController) doStartLoop(configContent, warmBalancerTag, warmTarget string) error {
-	log.Println("initializing core...")
+	coreInitMu.Lock()
+	defer coreInitMu.Unlock()
 	config, err := coreserial.LoadJSONConfig(strings.NewReader(configContent))
 	if err != nil {
 		return fmt.Errorf("config error: %w", err)
@@ -779,6 +826,7 @@ func (x *CoreController) doStartLoop(configContent, warmBalancerTag, warmTarget 
 		return fmt.Errorf("route inspection failed: %w", err)
 	}
 
+	setEnvVariable(tunFdKey, strconv.FormatInt(int64(x.tunFd), 10))
 	instance, err := core.New(config)
 	if err != nil {
 		return fmt.Errorf("core init failed: %w", err)
@@ -788,7 +836,7 @@ func (x *CoreController) doStartLoop(configContent, warmBalancerTag, warmTarget 
 		_ = instance.Close()
 		return fmt.Errorf("observation state restoration failed: %w", err)
 	}
-	stopTargetWatch, err := watchBalancerTargetChanges(instance, plan.tag, x.CallbackHandler)
+	stopTargetWatch, err := watchBalancerTargetChanges(instance, plan.tag, x.callback)
 	if err != nil {
 		_ = instance.Close()
 		return fmt.Errorf("balancer target watch failed: %w", err)
@@ -811,15 +859,15 @@ func (x *CoreController) doStartLoop(configContent, warmBalancerTag, warmTarget 
 		}
 	}
 
-	log.Println("starting core...")
-	x.coreInstance = instance
-	x.stopTargetWatch = stopTargetWatch
-	x.statsManager = instance.GetFeature(corestats.ManagerType()).(corestats.Manager)
-	x.IsRunning = true
 	if err := instance.Start(); err != nil {
-		x.doShutdown()
+		stopTargetWatch()
+		_ = instance.Close()
 		return fmt.Errorf("startup failed: %w", err)
 	}
+	x.instance = instance
+	x.stats = instance.Stats
+	x.stopTargetWatch = stopTargetWatch
+	x.probeContext, x.cancelProbes = context.WithCancel(context.Background())
 	if warmRouteApplied {
 		probeWarmRouteFirst(instance, warmTarget)
 	}
@@ -829,30 +877,27 @@ func (x *CoreController) doStartLoop(configContent, warmBalancerTag, warmTarget 
 			instance,
 			warmBalancerTag,
 			warmTarget,
-			x.CallbackHandler,
+			x.callback,
 			balancerTargetPollInterval,
 		)
 		x.warmRouteTimer = time.AfterFunc(warmRouteLifetime, func() {
-			x.coreMutex.Lock()
-			defer x.coreMutex.Unlock()
-			x.warmRouteTimer = nil
-			if !x.IsRunning || x.coreInstance != instance {
+			x.mu.Lock()
+			defer x.mu.Unlock()
+			if x.instance != instance {
 				return
 			}
+			x.warmRouteTimer = nil
 			reportWarmRouteReadinessDeadline(
 				instance,
 				warmBalancerTag,
 				warmTarget,
 				warmRouteLifetime,
-				x.CallbackHandler,
+				x.callback,
 			)
 		})
 	}
 
-	x.CallbackHandler.Startup()
-	x.CallbackHandler.OnEmitStatus(0, "Started successfully, running")
-
-	log.Println("Starting core successfully")
+	x.queueNotification(true)
 	return nil
 }
 

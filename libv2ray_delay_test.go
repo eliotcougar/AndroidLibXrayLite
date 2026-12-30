@@ -24,7 +24,7 @@ func TestMeasurePolicyGroupDelaySkipsDeadFirstMember(t *testing.T) {
 			config := fmt.Sprintf(`{
 				"log":{"loglevel":"none"},
 				"inbounds":[{"port":1,"protocol":"socks","settings":{"auth":"noauth"}}],
-				"outbounds":[{"tag":"member-dead","protocol":"blackhole"},{"tag":"member-good","protocol":"freedom"}],
+				"outbounds":[{"tag":"member-dead","protocol":"freedom","settings":{"firewall":[{"action":"block"}]}},{"tag":"member-good","protocol":"freedom"}],
 				"routing":{"balancers":[{"tag":"balancer","selector":["member-"],"fallbackTag":"member-dead","strategy":{"type":%q}}],
 				"rules":[{"type":"field","network":"tcp,udp","balancerTag":"balancer"}]},%s
 			}`, strategy, observer)
@@ -45,7 +45,7 @@ func TestMeasureStandaloneDelayKeepsFirstOutboundAndRemovesListeners(t *testing.
 	}))
 	defer server.Close()
 	config := `{"log":{"loglevel":"none"},"inbounds":[{"port":1,"protocol":"socks","settings":{"auth":"noauth"}}],
-		"outbounds":[{"tag":"tested","protocol":"freedom"},{"tag":"other","protocol":"blackhole"}],
+		"outbounds":[{"tag":"tested","protocol":"freedom"},{"tag":"other","protocol":"freedom","settings":{"firewall":[{"action":"block"}]}}],
 		"routing":{"rules":[{"type":"field","network":"tcp,udp","outboundTag":"other"}]}}`
 	if delay, err := MeasureOutboundDelay(config, server.URL); err != nil || delay < 0 {
 		t.Fatalf("standalone delay=%d err=%v", delay, err)
@@ -58,7 +58,7 @@ func TestMeasurePolicyGroupDelayUsesExplicitFallbackWhenAllMembersFail(t *testin
 	}))
 	defer server.Close()
 	config := fmt.Sprintf(`{"log":{"loglevel":"none"},
-		"outbounds":[{"tag":"member-dead","protocol":"blackhole"},{"tag":"fallback","protocol":"freedom"}],
+		"outbounds":[{"tag":"member-dead","protocol":"freedom","settings":{"firewall":[{"action":"block"}]}},{"tag":"fallback","protocol":"freedom"}],
 		"routing":{"balancers":[{"tag":"balancer","selector":["member-"],"fallbackTag":"fallback","strategy":{"type":"leastPing"}}],
 		"rules":[{"type":"field","network":"tcp,udp","balancerTag":"balancer"}]},
 		"observatory":{"subjectSelector":["member-"],"probeURL":%q,"probeInterval":"1h","enableConcurrency":true}}`, server.URL)

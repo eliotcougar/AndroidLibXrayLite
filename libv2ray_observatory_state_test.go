@@ -14,7 +14,6 @@ import (
 	coreobservatory "github.com/xtls/xray-core/app/observatory"
 	coreobservatoryburst "github.com/xtls/xray-core/app/observatory/burst"
 	core "github.com/xtls/xray-core/core"
-	coreextension "github.com/xtls/xray-core/features/extension"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 	"google.golang.org/protobuf/proto"
 )
@@ -41,7 +40,7 @@ func TestFailedStartReleasesInstanceBeforeRetry(t *testing.T) {
 	if err := controller.StartLoop(config, 0); err == nil || !strings.Contains(err.Error(), "startup failed") {
 		t.Fatalf("expected an occupied-port startup failure, got %v", err)
 	}
-	if controller.IsRunning || controller.coreInstance != nil || controller.statsManager != nil || controller.stopTargetWatch != nil {
+	if controller.GetIsRunning() || controller.instance != nil || controller.stats != nil || controller.stopTargetWatch != nil {
 		t.Fatal("failed startup retained running state or owned resources")
 	}
 	if err := listener.Close(); err != nil {
@@ -50,13 +49,13 @@ func TestFailedStartReleasesInstanceBeforeRetry(t *testing.T) {
 	if err := controller.StartLoop(config, 0); err != nil {
 		t.Fatalf("retry after releasing the port failed: %v", err)
 	}
-	if !controller.IsRunning {
+	if !controller.GetIsRunning() {
 		t.Fatal("successful retry did not publish running state")
 	}
 	if err := controller.StopLoop(); err != nil {
 		t.Fatal(err)
 	}
-	if controller.IsRunning || controller.coreInstance != nil {
+	if controller.GetIsRunning() || controller.instance != nil {
 		t.Fatal("stop after retry retained running state")
 	}
 }
@@ -108,7 +107,7 @@ func seedObservationTestState(t *testing.T, instance *core.Instance) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, feature := range instance.GetFeatures(coreextension.ObservatoryType()) {
+	for _, feature := range instance.Observatories() {
 		switch observer := feature.(type) {
 		case *coreobservatory.Observer:
 			if err := observer.RestoreObservation(data, []string{"group-A-1", "group-B-1", "group-B-2"}); err != nil {
@@ -149,7 +148,7 @@ func TestCompleteStateRestorationIncludesRoutedGroupsAndBothObservers(t *testing
 	if target, _ := firstBalancerPrincipleTarget(next, "balancer-B"); target != "group-B-2" {
 		t.Fatal("restored group used its dead first member")
 	}
-	for _, feature := range next.GetFeatures(coreextension.ObservatoryType()) {
+	for _, feature := range next.Observatories() {
 		if observer, ok := feature.(*coreobservatoryburst.Observer); ok {
 			report, _ := observer.GetObservation(context.Background())
 			if got := report.(*coreobservatory.ObservationResult).Status; len(got) != 1 || got[0].HealthPing.All != 3 {
@@ -159,7 +158,7 @@ func TestCompleteStateRestorationIncludesRoutedGroupsAndBothObservers(t *testing
 	}
 	// A fresh configuration with the same tag but different outbound settings
 	// must not inherit health measured through the preceding proxy definition.
-	changed := strings.Replace(content, `{"tag":"group-B-2","protocol":"freedom"}`, `{"tag":"group-B-2","protocol":"blackhole"}`, 1)
+	changed := strings.Replace(content, `{"tag":"group-B-2","protocol":"freedom"}`, `{"tag":"group-B-2","protocol":"freedom","settings":{"firewall":[{"action":"block"}]}}`, 1)
 	changedInstance, changedConfig := observationTestInstance(t, changed)
 	if _, err := restoreObservationState(changedInstance, changedConfig, saved); err != nil {
 		t.Fatal(err)
@@ -187,7 +186,8 @@ func TestNetworkRoundTripRestoresStateBeforeFreshProbesAndStopClearsIt(t *testin
 	content := observationTestConfig(server.URL)
 	old, _ := observationTestInstance(t, content)
 	seedObservationTestState(t, old)
-	x := &CoreController{CallbackHandler: observationTestCallback{}, coreInstance: old, IsRunning: true, configContent: content}
+	x := &CoreController{callback: observationTestCallback{}, instance: old, configContent: content}
+	x.probeContext, x.cancelProbes = context.WithCancel(context.Background())
 	defer x.StopLoop()
 	if err := x.UpdateNetworkIdentity("network-A", 1); err != nil {
 		t.Fatal(err)
@@ -195,7 +195,7 @@ func TestNetworkRoundTripRestoresStateBeforeFreshProbesAndStopClearsIt(t *testin
 	if count, err := x.ResetNetworkStateWithConfigAndObservatoryState("", "network-B", 2); err != nil || count != 0 {
 		t.Fatalf("unknown network borrowed state: %d %v", count, err)
 	}
-	if target, _ := firstBalancerPrincipleTarget(x.coreInstance, "balancer-B"); target != "" {
+	if target, _ := firstBalancerPrincipleTarget(x.instance, "balancer-B"); target != "" {
 		t.Fatal("A's route leaked into B")
 	}
 	if err := x.UpdateNetworkIdentity("network-A", 1); err == nil {
@@ -204,13 +204,13 @@ func TestNetworkRoundTripRestoresStateBeforeFreshProbesAndStopClearsIt(t *testin
 	if count, err := x.ResetNetworkStateWithConfigAndObservatoryState("", "network-A", 3); err != nil || count != 2 {
 		t.Fatalf("returning network lost full state: %d %v", count, err)
 	}
-	if target, _ := firstBalancerPrincipleTarget(x.coreInstance, "balancer-B"); target != "group-B-2" {
+	if target, _ := firstBalancerPrincipleTarget(x.instance, "balancer-B"); target != "group-B-2" {
 		t.Fatal("routed group did not recover immediately")
 	}
 	if _, err := x.ResetNetworkStateWithConfigAndObservatoryState("invalid configuration", "network-A", 3); err != nil {
 		t.Fatal("original configuration rollback failed", err)
 	}
-	if target, _ := firstBalancerPrincipleTarget(x.coreInstance, "balancer-B"); target != "group-B-2" {
+	if target, _ := firstBalancerPrincipleTarget(x.instance, "balancer-B"); target != "group-B-2" {
 		t.Fatal("rollback lost the destination network's state")
 	}
 	var workers sync.WaitGroup
@@ -221,7 +221,7 @@ func TestNetworkRoundTripRestoresStateBeforeFreshProbesAndStopClearsIt(t *testin
 	}()
 	go func() { defer workers.Done(); _ = x.StopLoop() }()
 	workers.Wait()
-	if x.IsRunning || len(x.networkObservations) != 0 || x.networkKey != "" {
+	if x.GetIsRunning() || len(x.networkObservations) != 0 || x.networkKey != "" {
 		t.Fatal("stop/reset race retained a core or network history")
 	}
 }

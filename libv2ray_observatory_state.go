@@ -7,9 +7,9 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/common/serial"
 	core "github.com/xtls/xray-core/core"
-	coreextension "github.com/xtls/xray-core/features/extension"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -103,8 +103,8 @@ func snapshotObservationState(instance *core.Instance, config *core.Config) (*ne
 		return nil, err
 	}
 	snapshot := &networkObservationState{outbounds: outbounds, settings: settings, states: make(map[string][]byte)}
-	for _, feature := range instance.GetFeatures(coreextension.ObservatoryType()) {
-		observer, ok := feature.(coreextension.StatefulObservatory)
+	for _, feature := range instance.Observatories() {
+		observer, ok := feature.(observatory.StatefulObservatory)
 		if !ok {
 			return nil, fmt.Errorf("observer %T does not support snapshots", feature)
 		}
@@ -135,7 +135,7 @@ func restoreObservationState(instance *core.Instance, config *core.Config, snaps
 		return 0, nil
 	}
 	var restored int32
-	for _, feature := range instance.GetFeatures(coreextension.ObservatoryType()) {
+	for _, feature := range instance.Observatories() {
 		kind := reflect.TypeOf(feature).String()
 		state, found := snapshot.states[kind]
 		oldSettings, oldFound := snapshot.settings[kind]
@@ -143,7 +143,7 @@ func restoreObservationState(instance *core.Instance, config *core.Config, snaps
 		if !found || !oldFound || !newFound || oldSettings != newSettings {
 			continue
 		}
-		observer, ok := feature.(coreextension.StatefulObservatory)
+		observer, ok := feature.(observatory.StatefulObservatory)
 		if !ok {
 			return restored, fmt.Errorf("observer %T does not support restoration", feature)
 		}
@@ -176,9 +176,9 @@ func (x *CoreController) rememberObservationState(key string, state *networkObse
 // UpdateNetworkIdentity identifies the initial underlay or refines its identity
 // on the same Android handle. A delayed event cannot relabel another network.
 func (x *CoreController) UpdateNetworkIdentity(networkKey string, networkHandle int64) error {
-	x.coreMutex.Lock()
-	defer x.coreMutex.Unlock()
-	if !x.IsRunning {
+	x.mu.Lock()
+	defer x.unlockAndNotify()
+	if x.instance == nil {
 		return nil
 	}
 	if strings.TrimSpace(networkKey) == "" || networkHandle == 0 {
@@ -196,20 +196,20 @@ func (x *CoreController) UpdateNetworkIdentity(networkKey string, networkHandle 
 // The replacement may be empty to reuse the running configuration. Rollback
 // also restores only the destination network's history, never the departed one.
 func (x *CoreController) ResetNetworkStateWithConfigAndObservatoryState(configContent, networkKey string, networkHandle int64) (int32, error) {
-	x.coreMutex.Lock()
-	defer x.coreMutex.Unlock()
-	if !x.IsRunning {
+	x.mu.Lock()
+	defer x.unlockAndNotify()
+	if x.instance == nil {
 		return 0, nil
 	}
 	if strings.TrimSpace(networkKey) == "" || networkHandle == 0 {
 		return 0, errors.New("network identity is required")
 	}
-	if x.networkKey != "" && x.coreInstance != nil {
+	if x.networkKey != "" && x.instance != nil {
 		config, err := coreserial.LoadJSONConfig(strings.NewReader(x.configContent))
 		if err != nil {
 			return 0, err
 		}
-		state, err := snapshotObservationState(x.coreInstance, config)
+		state, err := snapshotObservationState(x.instance, config)
 		if err != nil {
 			return 0, err
 		}
