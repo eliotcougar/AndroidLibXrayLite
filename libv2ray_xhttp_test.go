@@ -18,7 +18,7 @@ func TestRetireXHTTPClientsRequiresRunningInstance(t *testing.T) {
 	if got := controller.RetireXHTTPClients(); got != 0 {
 		t.Fatalf("stopped controller retired %d clients", got)
 	}
-	controller.IsRunning = true
+	controller.SetIsRunning(true)
 	if got := controller.RetireXHTTPClients(); got != 0 {
 		t.Fatalf("controller without an instance retired %d clients", got)
 	}
@@ -59,7 +59,7 @@ func TestStartFailureReleasesInstanceForSameConfigRetry(t *testing.T) {
 	if err := controller.StartLoop(config, 0); err == nil {
 		t.Fatal("startup unexpectedly succeeded on an occupied port")
 	}
-	if controller.IsRunning || controller.coreInstance != nil || controller.statsManager != nil {
+	if controller.GetIsRunning() || controller.instance != nil || controller.stats != nil {
 		t.Fatal("failed startup retained owned native resources")
 	}
 	if got := controller.RetireXHTTPClients(); got != 0 {
@@ -71,13 +71,13 @@ func TestStartFailureReleasesInstanceForSameConfigRetry(t *testing.T) {
 	if err := controller.StartLoop(config, 0); err != nil {
 		t.Fatalf("retry with the same config failed: %v", err)
 	}
-	if !controller.IsRunning || controller.coreInstance == nil || controller.statsManager == nil {
+	if !controller.GetIsRunning() || controller.instance == nil || controller.stats == nil {
 		t.Fatal("successful retry did not own its running instance and stats")
 	}
 	if err := controller.StopLoop(); err != nil {
 		t.Fatal(err)
 	}
-	if controller.IsRunning || controller.coreInstance != nil || controller.statsManager != nil {
+	if controller.GetIsRunning() || controller.instance != nil || controller.stats != nil {
 		t.Fatal("stop retained owned native resources")
 	}
 }
